@@ -122,6 +122,13 @@ INSPECT_REPEATED = (
 # zooms of one box count as the same picture.
 INSPECT_SAME_DIFF = 2.0
 
+# A change that says nothing about an action: the same small spot (at most
+# this share of the frame, within this margin in pixels) that already changed
+# on its own this many times before the action. A caret is about 2 x 18 px.
+AMBIENT_MAX_AREA = 0.002
+AMBIENT_MARGIN = 8
+AMBIENT_MIN_SEEN = 2
+
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
@@ -2199,6 +2206,11 @@ class Brain:
                 self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
             )
             moved = self._moved_since_mutation(self._last_posted_client_t)
+            if (changed is not None or moved) and self._only_ambient_since_mutation():
+                # A blinking caret or a clock ticked: the screen "changed", in
+                # the spot that was already changing before the action.
+                self._log("ambient_change_ignored", line=getattr(self._last_mutating_cmd, "as_written", None))
+                changed, moved = None, False
             if changed is None and not moved and self._last_mutating_cmd is not None:
                 cmd = self._last_mutating_cmd
                 if cmd.verb == "press" and "return" in cmd.args.get("keys", []):
@@ -2233,6 +2245,52 @@ class Brain:
             return True
         newest = self.ring.newest()
         return False if newest is not None and newest.seq > self._seq_at_mutation else None
+
+    def _only_ambient_since_mutation(self) -> bool:
+        """True when every changed frame since the last click or Return only
+        repeats a small change that was already happening on its own before
+        it: a blinking caret, a clock, a spinner. Such a frame says nothing
+        about the action (a click that missed its target used to pass as done
+        because the caret of a focused field kept blinking).
+
+        A spot counts as ambient when it changed at least AMBIENT_MIN_SEEN
+        times before the action, each time within AMBIENT_MAX_AREA of the
+        frame. False whenever this cannot be told: no frame sequence, a frame
+        without `changed_rect`, or changed frames that fell out of the ring."""
+        seq0, c0 = self._seq_at_mutation, self._changes_at_mutation
+        if seq0 is None or c0 is None:
+            return False
+        frames = [f for f in self.ring.latest(1 << 16) if f.changed]
+        after = [f for f in frames if f.seq > seq0]
+        if not after or len(after) < getattr(self.ring, "changes", 0) - c0:
+            return False
+
+        def small(f: Frame) -> list[int] | None:
+            r = f.meta.get("changed_rect")
+            if not (
+                isinstance(r, list) and len(r) == 4 and all(isinstance(v, int) and not isinstance(v, bool) for v in r)
+            ):
+                return None
+            return r if 0 < r[2] * r[3] <= AMBIENT_MAX_AREA * f.width * f.height else None
+
+        before = [r for f in frames if f.seq <= seq0 and (r := small(f)) is not None]
+
+        def ambient(f: Frame) -> bool:
+            r = small(f)
+            if r is None:
+                return False
+            m = AMBIENT_MARGIN
+            inside = [
+                b
+                for b in before
+                if r[0] >= b[0] - m
+                and r[1] >= b[1] - m
+                and r[0] + r[2] <= b[0] + b[2] + m
+                and r[1] + r[3] <= b[1] + b[3] + m
+            ]
+            return len(inside) >= AMBIENT_MIN_SEEN
+
+        return all(ambient(f) for f in after)
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
