@@ -122,12 +122,27 @@ INSPECT_REPEATED = (
 # zooms of one box count as the same picture.
 INSPECT_SAME_DIFF = 2.0
 
-# A change that says nothing about an action: the same small spot (at most
-# this share of the frame, within this margin in pixels) that already changed
-# on its own this many times before the action. A caret is about 2 x 18 px.
-AMBIENT_MAX_AREA = 0.002
-AMBIENT_MARGIN = 8
-AMBIENT_MIN_SEEN = 2
+# Telling an action's effect from what changes on its own (_only_ambient_since_mutation):
+# frames are compared on a grid of mean grey levels (4 px cells at 1280 wide,
+# so a line of small text still moves a cell), a cell differs above
+# AMBIENT_DIFF grey levels (JPEG noise stays under it), at least this many
+# frames before the action are needed to know what moves on its own, and a
+# screen where more than this share of the cells does is not judged.
+AMBIENT_GRID = (320, 200)
+AMBIENT_DIFF = 10
+AMBIENT_MIN_FRAMES = 3
+AMBIENT_MAX_SHARE = 0.25
+
+
+def _luma_grid(jpeg: bytes) -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    img = Image.open(BytesIO(jpeg))
+    img.draft("L", (AMBIENT_GRID[0] * 2, AMBIENT_GRID[1] * 2))
+    return img.convert("L").resize(AMBIENT_GRID, Image.Resampling.BOX).tobytes()
+
 
 # Roles that keep keyboard focus once clicked or pressed (Return there
 # submits the field's form or does nothing; it presses no button).
@@ -2247,50 +2262,53 @@ class Brain:
         return False if newest is not None and newest.seq > self._seq_at_mutation else None
 
     def _only_ambient_since_mutation(self) -> bool:
-        """True when every changed frame since the last click or Return only
-        repeats a small change that was already happening on its own before
-        it: a blinking caret, a clock, a spinner. Such a frame says nothing
-        about the action (a click that missed its target used to pass as done
-        because the caret of a focused field kept blinking).
+        """True when nothing changed since the last click or Return except
+        what was already changing on its own before it: a blinking caret, a
+        clock, the spinners of a terminal. Such frames say nothing about the
+        action (a click that missed its target used to pass as done while a
+        spinner turned elsewhere on screen).
 
-        A spot counts as ambient when it changed at least AMBIENT_MIN_SEEN
-        times before the action, each time within AMBIENT_MAX_AREA of the
-        frame. False whenever this cannot be told: no frame sequence, a frame
-        without `changed_rect`, or changed frames that fell out of the ring."""
+        Compares pixels, not `changed_rect`: that is one box around every
+        change in a frame, so two small spinners make it most of the screen.
+        The frames before the action give the cells that change on their
+        own; a frame after it counts when it differs from the last frame
+        before the action anywhere else. False whenever this cannot be told:
+        fewer than AMBIENT_MIN_FRAMES frames before the action, changed frames
+        that fell out of the ring, frames of another size, or a screen that
+        mostly changes on its own (a video)."""
         seq0, c0 = self._seq_at_mutation, self._changes_at_mutation
         if seq0 is None or c0 is None:
             return False
-        frames = [f for f in self.ring.latest(1 << 16) if f.changed]
-        after = [f for f in frames if f.seq > seq0]
-        if not after or len(after) < getattr(self.ring, "changes", 0) - c0:
+        frames = sorted((f for f in self.ring.latest(1 << 16) if f.changed), key=lambda f: f.seq)
+        before, after = [f for f in frames if f.seq <= seq0], [f for f in frames if f.seq > seq0]
+        if not after or len(after) < getattr(self.ring, "changes", 0) - c0 or len(before) < AMBIENT_MIN_FRAMES:
             return False
-
-        def small(f: Frame) -> list[int] | None:
-            r = f.meta.get("changed_rect")
-            if not (
-                isinstance(r, list) and len(r) == 4 and all(isinstance(v, int) and not isinstance(v, bool) for v in r)
-            ):
-                return None
-            return r if 0 < r[2] * r[3] <= AMBIENT_MAX_AREA * f.width * f.height else None
-
-        before = [r for f in frames if f.seq <= seq0 and (r := small(f)) is not None]
-
-        def ambient(f: Frame) -> bool:
-            r = small(f)
-            if r is None:
-                return False
-            m = AMBIENT_MARGIN
-            inside = [
-                b
-                for b in before
-                if r[0] >= b[0] - m
-                and r[1] >= b[1] - m
-                and r[0] + r[2] <= b[0] + b[2] + m
-                and r[1] + r[3] <= b[1] + b[3] + m
-            ]
-            return len(inside) >= AMBIENT_MIN_SEEN
-
-        return all(ambient(f) for f in after)
+        size = (before[-1].width, before[-1].height)
+        if any((f.width, f.height) != size for f in before + after):
+            return False
+        try:
+            grids = [_luma_grid(f.jpeg) for f in before + after]
+        except Exception:
+            return False
+        pre, post = grids[: len(before)], grids[len(before) :]
+        cols, rows = AMBIENT_GRID
+        own = [False] * (cols * rows)
+        for a, b in zip(pre, pre[1:]):
+            for i in range(cols * rows):
+                if abs(a[i] - b[i]) > AMBIENT_DIFF:
+                    own[i] = True
+        if sum(own) > AMBIENT_MAX_SHARE * cols * rows:
+            return False
+        # A spinner's edge moves by a cell between frames: widen by one.
+        wide = list(own)
+        for i, on in enumerate(own):
+            if on:
+                r, c = divmod(i, cols)
+                for rr in range(max(0, r - 1), min(rows, r + 2)):
+                    for cc in range(max(0, c - 1), min(cols, c + 2)):
+                        wide[rr * cols + cc] = True
+        base = pre[-1]
+        return not any(not wide[i] and abs(g[i] - base[i]) > AMBIENT_DIFF for g in post for i in range(cols * rows))
 
     def _moved_since_mutation(self, client_t: float | None) -> bool:
         """The ring counted a changed frame since the last click or Return.
