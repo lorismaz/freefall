@@ -1202,6 +1202,27 @@ public final class ClientSession {
 
     // MARK: - Commands
 
+    /// The refusal for a command that would post input while the Mac is
+    /// locked (or the session is off the console); nil when it may run. The
+    /// frame is then the lock screen, not the user's apps, and a click or key
+    /// would land on the login window. Dry run and Guide post nothing.
+    static let lockedRefusal = "screen_locked: the Mac is locked, nothing was sent; stop until the user unlocks it"
+    static func lockRefusal(_ command: Command, mode: InputMode, locked: Bool) -> String? {
+        guard locked, mode == .drive || mode == .background else { return nil }
+        switch command {
+        case .move, .holdMouse, .releaseMouse, .release, .pressElement, .typeElement, .focusElement: return lockedRefusal
+        default: return command.isMutating ? lockedRefusal : nil
+        }
+    }
+
+    /// Whether the login session is locked or not on the console (tests replace it).
+    var screenLocked: () -> Bool = {
+        guard let d = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if (d["CGSSessionScreenIsLocked"] as? Bool) == true { return true }
+        if let on = d[kCGSessionOnConsoleKey as String] as? Bool, !on { return true }
+        return false
+    }
+
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
         guard inFlight == nil, !queue.isEmpty else { return }
@@ -1228,6 +1249,10 @@ public final class ClientSession {
             var reason = "unparsed"
             if case .rejected(let r)? = parsed?.result { reason = r }
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
+            return
+        }
+        if let refusal = Self.lockRefusal(command, mode: backend.mode, locked: screenLocked()) {
+            finish(cmd, ExecOutcome(ok: false, error: refusal, via: "none"))
             return
         }
         if command.element != nil {

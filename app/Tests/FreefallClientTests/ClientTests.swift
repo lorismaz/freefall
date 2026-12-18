@@ -50,6 +50,25 @@ import Testing
         #expect(backend("dry-run") == nil)
     }
 
+    @Test func noInputIsPostedWhileTheMacIsLocked() {
+        let click = Command.click(x: 640, y: 413, button: .left, count: 1)
+        for mode in [InputMode.drive, .background] {
+            #expect(ClientSession.lockRefusal(click, mode: mode, locked: true) == ClientSession.lockedRefusal)
+            #expect(ClientSession.lockRefusal(.type(text: "a"), mode: mode, locked: true) != nil)
+            #expect(ClientSession.lockRefusal(.press(keys: ["return"]), mode: mode, locked: true) != nil)
+            #expect(ClientSession.lockRefusal(.open(target: "Notes"), mode: mode, locked: true) != nil)
+            #expect(ClientSession.lockRefusal(.pressElement(n: 1), mode: mode, locked: true) != nil)
+            #expect(ClientSession.lockRefusal(.move(x: 1, y: 1), mode: mode, locked: true) != nil)
+            // Nothing posted: these still run, so the model can wait or finish.
+            #expect(ClientSession.lockRefusal(.wait(ms: 500), mode: mode, locked: true) == nil)
+            #expect(ClientSession.lockRefusal(.inspect(x: 0, y: 0, w: 10, h: 10), mode: mode, locked: true) == nil)
+            #expect(ClientSession.lockRefusal(.done(text: "ok"), mode: mode, locked: true) == nil)
+            #expect(ClientSession.lockRefusal(click, mode: mode, locked: false) == nil)
+        }
+        #expect(ClientSession.lockRefusal(click, mode: .dryRun, locked: true) == nil)
+        #expect(ClientSession.lockRefusal(click, mode: .guide, locked: true) == nil)
+    }
+
     @Test func elementCommandsAreRefusedOutsideTheTargetApp() {
         let node = AXNode.application(pid: 1)  // launchd: never acted on, only its pid is read
         let snap = ElementSnapshot(role: "AXButton", name: "Send", frame: [0, 0, 10, 10], enabled: true, pid: 1)
