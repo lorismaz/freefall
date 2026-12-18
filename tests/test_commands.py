@@ -90,3 +90,43 @@ def test_code_fences_and_flush():
     out = parse_all(text)
     assert [c.verb for c in out] == ["click", "press", "done"]
     assert [c.index for c in out] == [0, 1, 2]
+
+
+# ---- a <tool_call> block a local model adds to its reply (Qwen through llama-server)
+
+
+def _lines(text):
+    return [p.as_written for p in parse_all(text, width=1280, height=827) if isinstance(p, Command)]
+
+
+def test_a_tool_call_block_after_a_command_does_not_get_the_command_rejected():
+    reply = (
+        "inspect 720 700 280 100<tool_call>\n<function=inspect>\n<parameter=720>\n700</parameter>\n"
+        "<parameter=280>\n100</parameter>\n</function>\n</tool_call>"
+    )
+    assert _lines(reply) == ["inspect 720 700 280 100"]
+    # Cut off before the block closed, and lines after a closed block still run.
+    assert _lines("inspect 720 700 280 100<tool_call>") == ["inspect 720 700 280 100"]
+    assert _lines("click 1 2<tool_call>x</tool_call>\nwait 100") == ["click 1 2", "wait 100"]
+    # The block restates the command: nothing in it runs a second time or on its own.
+    reply = (
+        'open "Calculator"<tool_call>\n<function=type>\n<parameter=">\n12*7=\n</parameter>\n</function>\n</tool_call>'
+    )
+    assert _lines(reply) == ['open "Calculator"']
+    assert all(isinstance(p, Command) for p in parse_all(reply, width=1280, height=827))
+
+
+def test_a_reply_that_is_only_a_tool_call_keeps_a_whole_command_in_its_function_tag():
+    assert _lines('<tool_call>\n<function=open "TextEdit"\n</function>\n</tool_call>\nwait 500') == [
+        'open "TextEdit"',
+        "wait 500",
+    ]
+    # Arguments spread over <parameter> lines cannot be read: no command is invented,
+    # and the planner is told what is missing.
+    reply = "<tool_call>\n<function=inspect>\n<parameter=730>\n40\n</parameter>\n</function>\n</tool_call>"
+    (only,) = parse_all(reply, width=1280, height=827)
+    assert isinstance(only, Rejected) and only.reason == "inspect needs X Y W H"
+
+
+def test_a_tool_call_tag_inside_quoted_text_is_text():
+    assert _lines('type "a <tool_call> b"\nclick 500 500') == ['type "a <tool_call> b"', "click 500 500"]
