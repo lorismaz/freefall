@@ -196,7 +196,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.title = "FixtureApp"
         w.contentView = NSHostingView(rootView: FixtureView(model: model))
         w.isReleasedWhenClosed = false
-        if let screen = NSScreen.main {
+        // FIXTURE_SCREEN=widest: the widest display instead of the main one, to
+        // test on an external or ultrawide display.
+        let widest = ProcessInfo.processInfo.environment["FIXTURE_SCREEN"] == "widest"
+        if let screen = widest ? NSScreen.screens.max(by: { $0.frame.width < $1.frame.width }) : NSScreen.main {
             // bottom-right corner of the main screen, away from where people work
             let f = screen.visibleFrame
             w.setFrameOrigin(NSPoint(x: f.maxX - 460, y: f.minY + 40))
@@ -206,6 +209,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // while another app stays frontmost.
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.orderFront(nil)
+        // FIXTURE_FRONT=1: above other apps' windows without taking focus, so a
+        // screenshot shows the window while another app stays frontmost.
+        if ProcessInfo.processInfo.environment["FIXTURE_FRONT"] == "1" { w.orderFrontRegardless() }
         window = w
         FileHandle.standardError.write(Data("FixtureApp: window at \(w.frame) visible=\(w.isVisible)\n".utf8))
         if ProcessInfo.processInfo.environment["FIXTURE_ACTIVATE"] == "1" {
