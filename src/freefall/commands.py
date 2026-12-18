@@ -639,7 +639,9 @@ class LineParser:
     buffer: str = ""
     count: int = 0
     in_fence: bool = False
+    in_tool_call: bool = False  # inside a <tool_call> block a model added to its reply
     prose: list[str] = field(default_factory=list)
+    _tool_call_bare: bool = False  # the open block had no command before its tag
     space: str = PIXELS
     elements: Any = None  # the element table shown to the model this turn
 
@@ -664,6 +666,47 @@ class LineParser:
         return self._line(line) if line.strip() else []
 
     def _line(self, line: str) -> list[Parsed]:
+        line = self._without_tool_call(line)
+        if line is None:
+            return []
+        return self._command_line(line)
+
+    def _without_tool_call(self, line: str) -> str | None:
+        """Drop the <tool_call> block some local models (Qwen through
+        llama-server) append to a valid command line, or write instead of one:
+
+            inspect 730 570 270 320<tool_call>
+            <function=inspect>
+            <parameter=730>
+            ...
+            </tool_call>
+
+        The command before the tag is kept; the block restates it in a
+        format this parser does not read, and used to get the whole line
+        rejected turn after turn. A block with no command before it is kept
+        only when its `<function=...` line is itself a whole command line
+        (`<function=open "TextEdit"`). A tag inside a quoted string is text.
+        None: nothing on this line to parse."""
+        if self.in_tool_call:
+            if TOOL_CALL_CLOSE in line:
+                self.in_tool_call = False
+                return self._without_tool_call(line.split(TOOL_CALL_CLOSE, 1)[1])
+            m = _TOOL_FUNCTION.fullmatch(line.strip())
+            if m and self._tool_call_bare:
+                self._tool_call_bare = False
+                return m.group(1)
+            return None
+        at = line.find(TOOL_CALL_OPEN)
+        if at < 0 or _in_quotes(line, at):
+            return line
+        head, tail = line[:at], line[at + len(TOOL_CALL_OPEN) :]
+        self.in_tool_call = True
+        self._tool_call_bare = not head.strip()
+        if TOOL_CALL_CLOSE in tail:
+            self.in_tool_call = False
+        return head if head.strip() else None
+
+    def _command_line(self, line: str) -> list[Parsed]:
         stripped = line.strip()
         if stripped.startswith("```"):
             self.in_fence = not self.in_fence
@@ -685,6 +728,23 @@ class LineParser:
             return []
         self.count += 1
         return [p]
+
+
+TOOL_CALL_OPEN, TOOL_CALL_CLOSE = "<tool_call>", "</tool_call>"
+# `<function=open "TextEdit"` or `<function=wait 500>`: a command line in the tag.
+_TOOL_FUNCTION = re.compile(r"<function=(.+?)>?")
+
+
+def _in_quotes(line: str, at: int) -> bool:
+    """True when position `at` of `line` is inside a double-quoted string."""
+    quoted, i = False, 0
+    while i < at:
+        if line[i] == "\\":
+            i += 1
+        elif line[i] == '"':
+            quoted = not quoted
+        i += 1
+    return quoted
 
 
 def parse_all(
